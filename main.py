@@ -1,237 +1,303 @@
+"""Vibration Trend Classification and Onset Estimation.
+
+Algorithm steps:
+1. Active filter (p90 threshold > 0.1 * p90).
+2. Despike (neighbour median agreement & deviation checks).
+3. Rules A/B (insufficient data checks on active series).
+4. Spike-first detection (plateau analysis & recovery).
+5. Step detection (MAD minimization across valid splits).
+6. Sustained rise regression (binned least squares slope).
+7. Step vs rise disambiguation (local vs overall slope ratio).
+8. Rule C (end elevation check for insufficient data).
+"""
+import sys
+import os
 import json
 import math
-import os
-import sys
+import glob
 
-def get_median(data):
-    if not data:
-        return 0.0
-    sorted_data = sorted(data)
-    n = len(sorted_data)
-    mid = n // 2
-    if n % 2 == 1:
-        return sorted_data[mid]
-    else:
-        return (sorted_data[mid - 1] + sorted_data[mid]) / 2.0
-
-def get_mean(data):
-    if not data:
-        return 0.0
-    return sum(data) / len(data)
-
-def classify_vibration(timestamps, values):
+def parse_input(filepath):
     try:
-        ts = [float(t) for t in timestamps]
-        vs = [float(v) for v in values]
-    except (ValueError, TypeError):
-        return "insufficient_data", None
+        with open(filepath, 'r') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None, None
+        timestamps = data.get("timestamps")
+        values = data.get("values")
+        if not isinstance(timestamps, list) or not isinstance(values, list):
+            return None, None
+        if len(timestamps) != len(values) or len(timestamps) == 0:
+            return None, None
+        
+        cleaned_ts = []
+        cleaned_vals = []
+        for t, v in zip(timestamps, values):
+            if isinstance(t, (int, float)) and isinstance(v, (int, float)):
+                if not (math.isnan(t) or math.isnan(v) or math.isinf(t) or math.isinf(v)):
+                    cleaned_ts.append(float(t))
+                    cleaned_vals.append(float(v))
+        if not cleaned_ts:
+            return None, None
+        
+        # Sort by timestamp
+        pairs = sorted(zip(cleaned_ts, cleaned_vals), key=lambda x: x[0])
+        ts = [p[0] for p in pairs]
+        vals = [p[1] for p in pairs]
+        return ts, vals
+    except Exception:
+        return None, None
 
-    if len(ts) != len(vs) or not ts:
-        return "insufficient_data", None
+def median(lst):
+    if not lst:
+        return 0.0
+    s = sorted(lst)
+    n = len(s)
+    if n % 2 == 1:
+        return s[n // 2]
+    else:
+        return (s[n // 2 - 1] + s[n // 2]) / 2.0
 
-    # Log space analysis of the raw series to remove glitches first
-    lvs_raw = [math.log(v) if v > 0 else math.log(1e-12) for v in vs]
-    
-    def despike(lvs):
-        n = len(lvs)
-        out = list(lvs)
-        for i in range(n):
-            left = lvs[max(0, i-3):i]
-            right = lvs[i+1:min(n, i+4)]
-            if not left or not right: continue
-            ml, mr = get_median(left), get_median(right)
-            if abs(ml - mr) < 0.3 and abs(lvs[i] - ml) > 0.9 and abs(lvs[i] - mr) > 0.9:
-                out[i] = (ml + mr) / 2.0
-        return out
+def moving_median(arr, window=3):
+    n = len(arr)
+    res = []
+    half = window // 2
+    for i in range(n):
+        start = max(0, i - half)
+        end = min(n, i + half + 1)
+        res.append(median(arr[start:end]))
+    return res
 
-    clean_lvs_raw = despike(lvs_raw)
-    vs_clean = [math.exp(l) for l in clean_lvs_raw]
+def process_series(ts, vals):
+    # Check positive values for p90
+    pos_vals = [v for v in vals if v > 0]
+    if pos_vals:
+        pos_sorted = sorted(pos_vals)
+        idx = int(0.9 * (len(pos_sorted) - 1))
+        p90 = pos_sorted[idx]
+        thresh = 0.1 * p90
+        active_indices = [i for i, v in enumerate(vals) if v > thresh]
+        if len(active_indices) < 15:
+            active_indices = list(range(len(vals)))
+    else:
+        active_indices = list(range(len(vals)))
 
-    # Identify active readings using cleaned values
-    min_v = min(vs_clean)
-    active_indices = list(range(len(vs_clean)))
-    potential_floor = [v for v in vs_clean if v <= min_v * 1.2]
-    if len(potential_floor) >= 3:
-        rest = [v for v in vs_clean if v > min_v * 5.0]
-        if rest and get_median(rest) > 5.0 * max(min_v, 1e-12):
-            # The floor should be at the start
-            floor_val = min_v * 2.0
-            first_active = 0
-            while first_active < len(vs_clean) and vs_clean[first_active] <= floor_val:
-                first_active += 1
-            active_indices = list(range(first_active, len(vs_clean)))
+    a_ts = [ts[i] for i in active_indices]
+    a_vals = [vals[i] for i in active_indices]
 
-    active_ts = [ts[i] for i in active_indices]
-    clean_lvs = [clean_lvs_raw[i] for i in active_indices]
-    n_active = len(clean_lvs)
+    # Convert to log values (using max(v, 1e-9) to avoid log(0))
+    a_log = [math.log(max(v, 1e-9)) for v in a_vals]
 
-    # Rule A: fewer than 15 valid readings
-    if n_active < 15:
-        return "insufficient_data", None
+    # 2. DESPIKE
+    # Replace a log value that differs by >0.9 from the medians of both its 3 neighbours on each side,
+    # when those two neighbour medians agree within 0.3, by their average.
+    despiked_log = list(a_log)
+    n_a = len(a_log)
+    for i in range(n_a):
+        # 3 neighbours on each side: left [i-3, i-1], right [i+1, i+3]
+        left_sub = a_log[max(0, i-3):i]
+        right_sub = a_log[i+1:min(n_a, i+4)]
+        if len(left_sub) >= 2 and len(right_sub) >= 2:
+            m_left = median(left_sub)
+            m_right = median(right_sub)
+            if abs(m_left - m_right) <= 0.3:
+                if abs(a_log[i] - m_left) > 0.9 and abs(a_log[i] - m_right) > 0.9:
+                    despiked_log[i] = (m_left + m_right) / 2.0
 
-    # Rule B: valid readings span less than 14 days
-    if not active_ts or active_ts[-1] - active_ts[0] < 14.0:
-        return "insufficient_data", None
-    n_active = len(clean_lvs)
-    baseline = get_median(clean_lvs[:max(5, n_active // 5)])
+    a_log = despiked_log
 
-    # 1. spike_recovery
-    # Plateau at least ~0.5 log units above baseline, at least 3 readings long,
-    # spanning at most 40% of the series, with an abrupt return to baseline.
-    span = active_ts[-1] - active_ts[0]
+    # 3. RULES A/B on active series
+    span = a_ts[-1] - a_ts[0] if n_a > 1 else 0.0
+    if n_a < 15 or span < 14.0:
+        return {"label": "insufficient_data", "onset_time": None}
+
+    baseline = median(a_log)
+
+    # 4. SPIKE FIRST (before step)
+    smoothed3 = moving_median(a_log, window=3)
+    # A spike is 3+ consecutive smoothed readings >= baseline + 0.5, plateau span <= 40% of total active span,
+    # with at least 3 readings after the plateau whose median is within 0.35 of baseline.
+    # Onset = timestamp of the first plateau reading. A level that stays high to the end is NOT a spike.
     i = 0
-    while i < n_active - 3:
-        if clean_lvs[i] >= baseline + 0.5:
-            j = i
-            while j < n_active and clean_lvs[j] >= baseline + 0.45:
-                j += 1
-            # j is the index after the plateau
-            plateau_len = j - i
-            if plateau_len >= 3 and (active_ts[j-1] - active_ts[i]) <= 0.4 * span:
-                # Check return to baseline
-                if j < n_active:
-                    after_plateau = clean_lvs[j:min(j+5, n_active)]
-                    if len(after_plateau) >= 2 and abs(get_median(after_plateau) - baseline) < 0.35:
-                        return "spike_recovery", active_ts[i]
-            i = j
+    spike_found = False
+    spike_onset = None
+    while i < n_a:
+        if smoothed3[i] >= baseline + 0.5:
+            start_i = i
+            while i < n_a and smoothed3[i] >= baseline + 0.5:
+                i += 1
+            plateau_len = i - start_i
+            if plateau_len >= 3:
+                plateau_span = a_ts[i-1] - a_ts[start_i]
+                if plateau_span <= 0.4 * span:
+                    # check at least 3 readings after plateau
+                    remaining = n_a - i
+                    if remaining >= 3:
+                        post_vals = a_log[i:i+min(10, remaining)] # or all remaining? Prompt says "at least 3 readings after the plateau whose median is within 0.35 of baseline"
+                        post_median = median(a_log[i:])
+                        if abs(post_median - baseline) <= 0.35:
+                            spike_found = True
+                            spike_onset = a_ts[start_i]
+                            break
         else:
             i += 1
 
-    # 2. step_stable
-    # Best single split by mean shift, >= 6 readings/10 days before,
-    # >= 7 readings/14 days after, stable new level afterwards.
-    best_split = None
-    best_score = -1.0
-    
-    # Prefix sums for O(n) mean shift
-    prefix_sum = [0.0] * (n_active + 1)
-    for k in range(n_active):
-        prefix_sum[k+1] = prefix_sum[k] + clean_lvs[k]
+    if spike_found:
+        return {"label": "spike_recovery", "onset_time": round(spike_onset, 4)}
 
-    for k in range(6, n_active - 7):
-        # Time constraints
-        if active_ts[k-1] - active_ts[0] < 10.0: continue
-        if active_ts[-1] - active_ts[k] < 14.0: continue
-        
-        mean_before = prefix_sum[k] / k
-        mean_after = (prefix_sum[n_active] - prefix_sum[k]) / (n_active - k)
-        
-        diff = mean_after - mean_before
-        # Stability check: new level should be stable (not still rising fast)
-        # Check median of the tail of the 'after' section vs mean_after
-        tail_start = k + (n_active - k) * 2 // 3
-        tail_med = get_median(clean_lvs[tail_start:])
-        
-        if abs(diff) >= 0.35 and abs(tail_med - mean_after) < 0.3:
-            # Score can be simple absolute difference weighted by sample size or just abs diff
-            score = abs(diff)
-            if score > best_score:
-                best_score = score
-                best_split = k
-                
-    if best_split is not None:
-        # Before finalizing step_stable, check if it's better described as sustained_rise
-        pass # Will check rise below
+    # 5. STEP
+    # consider splits with >=6 readings before and >=7 after, >=10 days before, >=14 days after,
+    # median-after minus median-before >= 0.18, and the median of the last third after the split within 0.3 of the after median.
+    # Choose split that MINIMISES total absolute deviation of log values from their segment medians.
+    best_split_idx = None
+    min_tad = float('inf')
 
-    # 3. sustained_rise
-    # Gradual linear trend of per-time-bin medians with total fitted rise at least ~0.6 log units.
-    # Onset is the first timestamp where the 3-point median level is clearly elevated.
-    bins = 10
-    bin_width = span / bins
-    bin_centers = []
-    bin_medians = []
-    for b in range(bins):
-        lo = active_ts[0] + b * bin_width
-        hi = active_ts[0] + (b + 1) * bin_width if b < bins - 1 else active_ts[-1] + 1e-9
-        indices = [idx for idx, t in enumerate(active_ts) if lo <= t < hi]
-        if indices:
-            bin_centers.append(lo + bin_width / 2.0)
-            bin_medians.append(get_median([clean_lvs[idx] for idx in indices]))
-            
-    slope = 0.0
-    if len(bin_medians) >= 3:
-        # Simple linear regression
-        mean_x = get_mean(bin_centers)
-        mean_y = get_mean(bin_medians)
-        num = sum((x - mean_x) * (y - mean_y) for x, y in zip(bin_centers, bin_medians))
-        den = sum((x - mean_x) ** 2 for x in bin_centers)
-        if den > 0:
-            slope = num / den
-    
-    total_rise = slope * span
-    
-    # Onset for rise
+    for s_idx in range(6, n_a - 7):
+        n_before = s_idx
+        n_after = n_a - s_idx
+        if n_before < 6 or n_after < 7:
+            continue
+        days_before = a_ts[s_idx - 1] - a_ts[0]
+        days_after = a_ts[-1] - a_ts[s_idx]
+        if days_before < 10.0 or days_after < 14.0:
+            continue
+
+        seg_b = a_log[:s_idx]
+        seg_a = a_log[s_idx:]
+        med_b = median(seg_b)
+        med_a = median(seg_a)
+
+        if (med_a - med_b) < 0.18:
+            continue
+
+        # median of the last third after the split within 0.3 of the after median
+        third_len = max(1, len(seg_a) // 3)
+        last_third = seg_a[-third_len:]
+        if abs(median(last_third) - med_a) > 0.3:
+            continue
+
+        # Calculate Total Absolute Deviation (TAD)
+        tad = sum(abs(v - med_b) for v in seg_b) + sum(abs(v - med_a) for v in seg_a)
+        if tad < min_tad:
+            min_tad = tad
+            best_split_idx = s_idx
+
+    step_found = best_split_idx is not None
+    step_onset = a_ts[best_split_idx] if step_found else None
+
+    # 6. SUSTAINED RISE
+    # split active span into 10 bins, take median log value per bin, fit line by least squares; total rise = slope * span.
+    # If total rise >= 0.6, onset = timestamp of first reading where median of next 3 log values exceeds EARLY baseline + 0.3.
+    # EARLY baseline = median of first max(5, n//5) log values.
+    n_bins = 10
+    t_min = a_ts[0]
+    t_max = a_ts[-1]
+    bin_width = (t_max - t_min) / n_bins if t_max > t_min else 1.0
+
+    bin_times = []
+    bin_vals = []
+    for b in range(n_bins):
+        b_start = t_min + b * bin_width
+        b_end = t_min + (b + 1) * bin_width if b < n_bins - 1 else t_max + 1e-9
+        b_vals_list = [a_log[j] for j, t in enumerate(a_ts) if b_start <= t < b_end]
+        if b_vals_list:
+            bin_times.append(b_start + bin_width / 2.0)
+            bin_vals.append(median(b_vals_list))
+
+    total_rise = 0.0
+    if len(bin_vals) >= 3:
+        # Least squares fit: y = m * t + c
+        mean_t = sum(bin_times) / len(bin_times)
+        mean_v = sum(bin_vals) / len(bin_vals)
+        num = sum((bin_times[k] - mean_t) * (bin_vals[k] - mean_v) for k in range(len(bin_times)))
+        den = sum((bin_times[k] - mean_t) ** 2 for k in range(len(bin_times)))
+        slope = num / den if den > 0 else 0.0
+        total_rise = slope * span
+
+    rise_found = total_rise >= 0.6
     rise_onset = None
-    if total_rise >= 0.6:
-        # First timestamp where 3-point median level is clearly elevated (e.g. > baseline + 0.3)
-        for i in range(n_active - 2):
-            if get_median(clean_lvs[i:i+3]) > baseline + 0.3:
-                rise_onset = active_ts[i]
+    if rise_found:
+        early_n = max(5, n_a // 5)
+        early_base = median(a_log[:early_n])
+        for k in range(n_a - 2):
+            m3 = median(a_log[k:k+3])
+            if m3 > early_base + 0.3:
+                rise_onset = a_ts[k]
                 break
+        if rise_onset is None:
+            rise_onset = a_ts[0]
 
-    # Final decision between step and rise
-    if best_split is not None:
-        # If it looks like a step but there's also a strong linear trend, 
-        # use a heuristic to distinguish. Usually step has a higher "jump" than bins.
-        jumps = [abs(bin_medians[i+1] - bin_medians[i]) for i in range(len(bin_medians)-1)]
-        max_jump = max(jumps) if jumps else 0.0
-        if total_rise >= 0.6 and max_jump < 0.5 * total_rise:
-            return "sustained_rise", rise_onset
-        return "step_stable", active_ts[best_split]
+    # 7. STEP vs RISE
+    # if a step was found and total rise >= 0.6, compare local slope around split (smoothed values 3 readings before to 2 readings after, divided by their time span) with overall slope (total rise / span).
+    # If local slope >= 4x overall slope, step wins; otherwise sustained rise wins. If total rise < 0.6, step wins.
+    final_label = None
+    final_onset = None
 
-    if total_rise >= 0.6 and rise_onset is not None:
-        return "sustained_rise", rise_onset
+    if step_found and rise_found:
+        # local slope around split
+        s_idx = best_split_idx
+        loc_start_idx = max(0, s_idx - 3)
+        loc_end_idx = min(n_a - 1, s_idx + 2)
+        loc_span = a_ts[loc_end_idx] - a_ts[loc_start_idx]
+        if loc_span > 0:
+            loc_change = smoothed3[loc_end_idx] - smoothed3[loc_start_idx]
+            local_slope = loc_change / loc_span
+        else:
+            local_slope = 0.0
+        overall_slope = total_rise / span if span > 0 else 0.0
 
-    # Rule C: only the tail 2-5 rising readings and the span is less than 7 days.
-    # Check if there is a departure at the very end that doesn't qualify for sustained_rise yet.
-    if clean_lvs[-1] > baseline + 0.4:
-        k = n_active - 1
-        while k >= 0 and clean_lvs[k] > baseline + 0.4:
-            k -= 1
-        rising_count = n_active - 1 - k
-        if 2 <= rising_count <= 5:
-            departure_span = active_ts[-1] - active_ts[k+1]
-            if departure_span < 7.0:
-                return "insufficient_data", None
+        if local_slope >= 4.0 * overall_slope:
+            final_label = "step_stable"
+            final_onset = step_onset
+        else:
+            final_label = "sustained_rise"
+            final_onset = rise_onset
+    elif step_found:
+        final_label = "step_stable"
+        final_onset = step_onset
+    elif rise_found:
+        final_label = "sustained_rise"
+        final_onset = rise_onset
+    else:
+        # 8. RULE C (check last, only when no spike, step or rise was found):
+        # if the last reading exceeds baseline + 0.4, count consecutive elevated readings at the end;
+        # if that count is 2-5 and they span < 7 days, return insufficient_data. Otherwise return no_change.
+        if a_log[-1] > baseline + 0.4:
+            count = 0
+            for k in range(n_a - 1, -1, -1):
+                if a_log[k] > baseline + 0.4:
+                    count += 1
+                else:
+                    break
+            if 2 <= count <= 5:
+                # check span of these count readings
+                sub_span = a_ts[-1] - a_ts[-count]
+                if sub_span < 7.0:
+                    return {"label": "insufficient_data", "onset_time": None}
+            return {"label": "no_change", "onset_time": None}
+        else:
+            return {"label": "no_change", "onset_time": None}
 
-    return "no_change", None
+    return {"label": final_label, "onset_time": round(final_onset, 4) if final_onset is not None else None}
 
 def main():
-    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-        
-    if not os.path.exists(input_dir):
-        return
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", ".")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", ".")
+    os.makedirs(output_dir, exist_ok=True)
 
-    files = [f for f in os.listdir(input_dir) if f.endswith(".in")]
-    files.sort()
-    
-    for filename in files:
-        input_path = os.path.join(input_dir, filename)
-        output_path = os.path.join(output_dir, filename.replace(".in", ".out"))
-        
-        try:
-            with open(input_path, "r", encoding="utf-8") as f:
-                line = f.readline()
-                if not line:
-                    data = {"timestamps": [], "values": []}
-                else:
-                    data = json.loads(line)
-        except Exception:
-            data = {"timestamps": [], "values": []}
-            
-        label, onset = classify_vibration(data.get("timestamps", []), data.get("values", []))
-        
-        output_data = {
-            "label": label,
-            "onset_time": onset
-        }
-        
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(output_data) + "\n")
+    in_files = glob.glob(os.path.join(input_dir, "*.in"))
+    for inf in in_files:
+        basename = os.path.basename(inf)
+        outname = basename[:-3] + ".out"
+        outpath = os.path.join(output_dir, outname)
+
+        ts, vals = parse_input(inf)
+        if ts is None or vals is None:
+            res = {"label": "insufficient_data", "onset_time": None}
+        else:
+            res = process_series(ts, vals)
+
+        with open(outpath, 'w') as f:
+            json.dump(res, f)
 
 if __name__ == "__main__":
     main()
